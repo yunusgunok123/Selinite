@@ -1,10 +1,26 @@
+import html
+import json
+import random
 import re
+import time
+import xml.etree.ElementTree as ET
+from urllib.parse import urlparse, parse_qs
 
+import requests
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
 from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import (
+    IpBlocked,
+    RequestBlocked,
+    PoTokenRequired,
+    TranscriptsDisabled,
+    NoTranscriptFound,
+    VideoUnavailable,
+)
 
 
 # =========================================================
@@ -17,20 +33,83 @@ client = genai.Client()
 
 MODEL = "gemini-3.1-flash-lite"
 
-# Approximate maximum number of characters in one
-# Gemini request.
-#
-# Larger values:
-#   - fewer API requests
-#   - less repeated prompt overhead
-#
-# Smaller values:
-#   - smaller individual requests
-#   - slightly more contextual boundaries
-MAX_BATCH_CHARS = 12000
 
+# ---------------------------------------------------------
+# Translation batching
+# ---------------------------------------------------------
+
+# Smaller batches improve reliability of structured output.
+#
+# We also limit the number of subtitle lines because a batch
+# containing many very short subtitles can otherwise contain
+# a surprisingly large number of JSON objects.
+
+MAX_BATCH_CHARS = 8000
+MAX_BATCH_LINES = 100
+
+
+# Number of normal attempts for a batch.
 MAX_TRANSLATION_RETRIES = 2
 
+
+# Missing IDs are repaired separately.
+MAX_REPAIR_RETRIES = 2
+
+
+# Number of subtitles supplied as non-output context around
+# each translation batch.
+CONTEXT_LINES = 5
+
+
+# ---------------------------------------------------------
+# Cache lifetime
+# ---------------------------------------------------------
+
+# One day is more than enough for a hobby application.
+CACHE_TTL = 60 * 60 * 24
+
+
+# ---------------------------------------------------------
+# InnerTube configuration
+# ---------------------------------------------------------
+
+# Current Android client information commonly used by
+# open-source YouTube InnerTube implementations.
+#
+# The exact client version can eventually change, since
+# InnerTube is an undocumented API.
+ANDROID_CLIENT_NAME = "ANDROID"
+ANDROID_CLIENT_VERSION = "20.10.38"
+
+ANDROID_USER_AGENT = (
+    "com.google.android.youtube/"
+    f"{ANDROID_CLIENT_VERSION} "
+    "(Linux; U; Android 11) gzip"
+)
+
+
+# A currently known Android InnerTube API key.
+#
+# We first try to extract the key from the YouTube watch
+# page. This is only a fallback if YouTube does not expose
+# it in the page response.
+FALLBACK_INNERTUBE_API_KEY = (
+    "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w"
+)
+
+
+# ---------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------
+
+HTTP_TIMEOUT = 20
+
+HTTP_RETRIES = 3
+
+
+# =========================================================
+# Languages
+# =========================================================
 
 LANGUAGES = {
     "English": "English",
@@ -52,10 +131,53 @@ LANGUAGES = {
 
 
 # =========================================================
+# Generic HTTP session
+# =========================================================
+
+def make_http_session():
+    """
+    Create one requests session for a transcript operation.
+
+    Sharing a session allows YouTube cookies received from the
+    watch page to be reused when fetching the caption URL.
+    """
+
+    session = requests.Session()
+
+    session.headers.update(
+        {
+            "Accept-Language": "en-US,en;q=0.9",
+            "User-Agent": (
+                "Mozilla/5.0 "
+                "(Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 "
+                "(KHTML, like Gecko) "
+                "Chrome/151.0.0.0 "
+                "Safari/537.36"
+            ),
+        }
+    )
+
+    return session
+
+
+# =========================================================
 # YouTube utilities
 # =========================================================
 
 def extract_video_id(url):
+    """
+    Extract an 11-character YouTube video ID.
+
+    Supports:
+        youtube.com/watch?v=
+        youtu.be/
+        youtube.com/embed/
+        youtube.com/shorts/
+    """
+
+    url = url.strip()
+
     patterns = [
         r"(?:youtube\.com/watch\?v=)([^&]+)",
         r"(?:youtu\.be/)([^?&]+)",
@@ -64,24 +186,675 @@ def extract_video_id(url):
     ]
 
     for pattern in patterns:
-        match = re.search(pattern, url)
+
+        match = re.search(
+            pattern,
+            url,
+            flags=re.IGNORECASE,
+        )
 
         if match:
-            return match.group(1)
+
+            video_id = match.group(1)
+
+            # YouTube IDs are normally exactly 11 characters.
+            if len(video_id) == 11:
+                return video_id
 
     return None
 
 
-def get_transcript(video_id):
+# =========================================================
+# HTTP retry helper
+# =========================================================
+
+def request_with_retry(
+    session,
+    method,
+    url,
+    *,
+    kwargs=None,
+    retries=HTTP_RETRIES,
+):
     """
-    Get the best available transcript.
+    Retry transient network/HTTP errors with exponential backoff.
+    """
+
+    if kwargs is None:
+        kwargs = {}
+
+    last_error = None
+
+    for attempt in range(retries):
+
+        try:
+
+            response = session.request(
+                method,
+                url,
+                timeout=HTTP_TIMEOUT,
+                **kwargs,
+            )
+
+            # Retry common transient server/rate-limit errors.
+            if response.status_code in {
+                429,
+                500,
+                502,
+                503,
+                504,
+            }:
+
+                if attempt == retries - 1:
+                    response.raise_for_status()
+
+                delay = (
+                    1.0 * (2 ** attempt)
+                    + random.uniform(0, 0.5)
+                )
+
+                time.sleep(delay)
+
+                continue
+
+            response.raise_for_status()
+
+            return response
+
+        except requests.RequestException as exc:
+
+            last_error = exc
+
+            if attempt == retries - 1:
+                raise
+
+            delay = (
+                1.0 * (2 ** attempt)
+                + random.uniform(0, 0.5)
+            )
+
+            time.sleep(delay)
+
+    raise last_error
+
+
+# =========================================================
+# InnerTube
+# =========================================================
+
+def extract_innertube_api_key(page_html):
+    """
+    Extract INNERTUBE_API_KEY from YouTube HTML.
+
+    YouTube normally embeds this value in the page's
+    ytcfg/configuration data.
+    """
+
+    patterns = [
+        r'"INNERTUBE_API_KEY":"([^"]+)"',
+        r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"',
+    ]
+
+    for pattern in patterns:
+
+        match = re.search(
+            pattern,
+            page_html,
+        )
+
+        if match:
+            return match.group(1)
+
+    return FALLBACK_INNERTUBE_API_KEY
+
+
+def get_youtube_watch_page(
+    session,
+    video_id,
+):
+    """
+    Fetch the normal YouTube watch page.
+
+    This serves two purposes:
+        1. establishes normal YouTube cookies
+        2. gives us the current InnerTube API key
+    """
+
+    url = (
+        "https://www.youtube.com/watch"
+        f"?v={video_id}"
+        "&hl=en"
+        "&gl=US"
+    )
+
+    response = request_with_retry(
+        session,
+        "GET",
+        url,
+    )
+
+    return (
+        response.text,
+        extract_innertube_api_key(
+            response.text
+        ),
+    )
+
+
+def build_android_player_context():
+    """
+    Build the Android InnerTube client context.
+    """
+
+    return {
+        "client": {
+            "clientName": ANDROID_CLIENT_NAME,
+            "clientVersion": ANDROID_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US",
+        }
+    }
+
+
+def get_inner_tube_player_response(
+    session,
+    video_id,
+    api_key,
+):
+    """
+    Ask YouTube's InnerTube player endpoint for the
+    Android client player response.
+    """
+
+    url = (
+        "https://www.youtube.com/youtubei/v1/player"
+        f"?key={api_key}"
+        "&prettyPrint=false"
+    )
+
+    body = {
+        "context": build_android_player_context(),
+        "videoId": video_id,
+
+        # These values are commonly accepted by the player
+        # endpoint and make the request resemble an ordinary
+        # playback request.
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": ANDROID_USER_AGENT,
+        "X-YouTube-Client-Name": "3",
+        "X-YouTube-Client-Version": (
+            ANDROID_CLIENT_VERSION
+        ),
+    }
+
+    response = request_with_retry(
+        session,
+        "POST",
+        url,
+        kwargs={
+            "headers": headers,
+            "json": body,
+        },
+    )
+
+    return response.json()
+
+
+# =========================================================
+# Caption track selection
+# =========================================================
+
+def select_caption_track(caption_tracks):
+    """
+    Select the best available source transcript.
 
     Preference:
-        1. Manually created
-        2. Auto-generated
+        1. manually created
+        2. automatically generated
 
-    The source language comes directly from YouTube.
-    No Gemini language-detection request is required.
+    We do not force a particular language because the source
+    language should remain whatever YouTube actually provides.
+    """
+
+    if not caption_tracks:
+        return None
+
+    manual = [
+        track
+        for track in caption_tracks
+        if track.get("kind") != "asr"
+    ]
+
+    if manual:
+        return manual[0]
+
+    generated = [
+        track
+        for track in caption_tracks
+        if track.get("kind") == "asr"
+    ]
+
+    if generated:
+        return generated[0]
+
+    return caption_tracks[0]
+
+
+# =========================================================
+# Transcript parsing
+# =========================================================
+
+def parse_json3_transcript(data):
+    """
+    Parse YouTube's JSON3 caption format.
+
+    JSON3 normally contains events with:
+        tStartMs
+        dDurationMs
+        segs[].utf8
+    """
+
+    events = data.get("events", [])
+
+    lines = []
+
+    for event in events:
+
+        segments = event.get("segs")
+
+        if not segments:
+            continue
+
+        text_parts = []
+
+        for segment in segments:
+
+            text = segment.get("utf8")
+
+            if text is not None:
+                text_parts.append(text)
+
+        text = "".join(
+            text_parts
+        )
+
+        # YouTube occasionally emits newline-only events.
+        text = text.replace(
+            "\r\n",
+            "\n",
+        ).replace(
+            "\r",
+            "\n",
+        )
+
+        text = text.strip()
+
+        if not text:
+            continue
+
+        start_ms = event.get(
+            "tStartMs",
+            0,
+        )
+
+        duration_ms = event.get(
+            "dDurationMs",
+            0,
+        )
+
+        lines.append(
+            {
+                "text": text,
+                "start": float(
+                    start_ms
+                ) / 1000.0,
+                "duration": float(
+                    duration_ms
+                ) / 1000.0,
+            }
+        )
+
+    return lines
+
+
+def parse_xml_transcript(xml_text):
+    """
+    Parse YouTube's XML/srv3 caption format.
+
+    Example:
+
+        <text start="1.2" dur="2.4">
+            Hello
+        </text>
+    """
+
+    root = ET.fromstring(
+        xml_text
+    )
+
+    lines = []
+
+    for element in root.iter():
+
+        # YouTube normally uses <text>.
+        if element.tag.lower() != "text":
+            continue
+
+        text = "".join(
+            element.itertext()
+        )
+
+        text = html.unescape(
+            text
+        )
+
+        text = (
+            text
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .strip()
+        )
+
+        if not text:
+            continue
+
+        try:
+
+            start = float(
+                element.attrib.get(
+                    "start",
+                    "0",
+                )
+            )
+
+            duration = float(
+                element.attrib.get(
+                    "dur",
+                    "0",
+                )
+            )
+
+        except ValueError:
+
+            continue
+
+        lines.append(
+            {
+                "text": text,
+                "start": start,
+                "duration": duration,
+            }
+        )
+
+    return lines
+
+
+def fetch_caption_track(
+    session,
+    track,
+):
+    """
+    Fetch a selected caption track.
+
+    JSON3 is tried first, followed by XML.
+    """
+
+    base_url = track.get(
+        "baseUrl"
+    )
+
+    if not base_url:
+        raise ValueError(
+            "Caption track has no baseUrl."
+        )
+
+    headers = {
+        "User-Agent": ANDROID_USER_AGENT,
+        "Referer": "https://www.youtube.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    # -----------------------------------------------------
+    # Attempt 1: JSON3
+    # -----------------------------------------------------
+
+    try:
+
+        response = request_with_retry(
+            session,
+            "GET",
+            base_url,
+            kwargs={
+                "params": {
+                    "fmt": "json3",
+                },
+                "headers": headers,
+            },
+        )
+
+        body = response.text.strip()
+
+        if body:
+
+            try:
+
+                data = response.json()
+
+                lines = parse_json3_transcript(
+                    data
+                )
+
+                if lines:
+                    return lines
+
+            except (
+                json.JSONDecodeError,
+                ValueError,
+            ):
+                pass
+
+    except requests.RequestException:
+        pass
+
+    # -----------------------------------------------------
+    # Attempt 2: XML
+    # -----------------------------------------------------
+
+    try:
+
+        response = request_with_retry(
+            session,
+            "GET",
+            base_url,
+            kwargs={
+                "headers": headers,
+            },
+        )
+
+        body = response.text.strip()
+
+        if body:
+
+            lines = parse_xml_transcript(
+                body
+            )
+
+            if lines:
+                return lines
+
+    except (
+        requests.RequestException,
+        ET.ParseError,
+        ValueError,
+    ):
+        pass
+
+    raise ValueError(
+        "YouTube returned an empty or unusable "
+        "caption response."
+    )
+
+
+# =========================================================
+# Direct InnerTube transcript
+# =========================================================
+
+def get_transcript_innertube(video_id):
+    """
+    Fetch a YouTube transcript using the Android
+    InnerTube player endpoint.
+
+    No YouTube Data API key is required.
+    """
+
+    session = make_http_session()
+
+    # -----------------------------------------------------
+    # Get watch page + current InnerTube key
+    # -----------------------------------------------------
+
+    try:
+
+        page_html, api_key = (
+            get_youtube_watch_page(
+                session,
+                video_id,
+            )
+        )
+
+    except Exception:
+        # The Android endpoint can still be useful even if
+        # the normal watch page could not be fetched.
+        api_key = FALLBACK_INNERTUBE_API_KEY
+
+    # -----------------------------------------------------
+    # Get Android player response
+    # -----------------------------------------------------
+
+    player = get_inner_tube_player_response(
+        session,
+        video_id,
+        api_key,
+    )
+
+    playability = player.get(
+        "playabilityStatus",
+        {},
+    )
+
+    status = playability.get(
+        "status"
+    )
+
+    if status == "ERROR":
+
+        reason = playability.get(
+            "reason",
+            "Unknown YouTube error.",
+        )
+
+        raise ValueError(
+            f"YouTube rejected the video request: "
+            f"{reason}"
+        )
+
+    # -----------------------------------------------------
+    # Caption tracks
+    # -----------------------------------------------------
+
+    captions = player.get(
+        "captions",
+        {},
+    )
+
+    renderer = captions.get(
+        "playerCaptionsTracklistRenderer",
+        {},
+    )
+
+    tracks = renderer.get(
+        "captionTracks",
+        [],
+    )
+
+    if not tracks:
+
+        raise NoTranscriptFound(
+            video_id,
+            [],
+        )
+
+    selected = select_caption_track(
+        tracks
+    )
+
+    if selected is None:
+
+        raise NoTranscriptFound(
+            video_id,
+            [],
+        )
+
+    # -----------------------------------------------------
+    # Transcript content
+    # -----------------------------------------------------
+
+    lines = fetch_caption_track(
+        session,
+        selected,
+    )
+
+    if not lines:
+
+        raise ValueError(
+            "YouTube returned no usable subtitle lines."
+        )
+
+    # -----------------------------------------------------
+    # Language metadata
+    # -----------------------------------------------------
+
+    language_code = selected.get(
+        "languageCode",
+        "",
+    )
+
+    language_name = (
+        selected
+        .get("name", {})
+        .get("simpleText")
+    )
+
+    if not language_name:
+        language_name = language_code or "Unknown"
+
+    is_generated = (
+        selected.get("kind") == "asr"
+    )
+
+    return {
+        "language": language_name,
+        "language_code": language_code,
+        "is_generated": is_generated,
+        "lines": lines,
+    }
+
+
+# =========================================================
+# youtube-transcript-api fallback
+# =========================================================
+
+def get_transcript_library(video_id):
+    """
+    Final free fallback.
+
+    The library remains useful for videos for which the
+    InnerTube path happens to fail.
     """
 
     api = YouTubeTranscriptApi()
@@ -91,38 +864,46 @@ def get_transcript(video_id):
     )
 
     if not transcript_list:
+
         raise ValueError(
             "No transcripts are available for this video."
         )
 
-    # Prefer manually created transcripts.
-    manual_transcripts = [
+    # -----------------------------------------------------
+    # Manual first
+    # -----------------------------------------------------
+
+    manual = [
         transcript
         for transcript in transcript_list
         if not transcript.is_generated
     ]
 
-    if manual_transcripts:
-        selected = manual_transcripts[0]
+    if manual:
+
+        selected = manual[0]
 
     else:
-        generated_transcripts = [
+
+        generated = [
             transcript
             for transcript in transcript_list
             if transcript.is_generated
         ]
 
-        if not generated_transcripts:
+        if not generated:
+
             raise ValueError(
                 "No usable transcripts are available."
             )
 
-        selected = generated_transcripts[0]
+        selected = generated[0]
 
     transcript = selected.fetch()
 
     return {
         "language": selected.language,
+        "language_code": selected.language_code,
         "is_generated": selected.is_generated,
         "lines": [
             {
@@ -136,15 +917,91 @@ def get_transcript(video_id):
 
 
 # =========================================================
+# Transcript fetching with free fallback chain
+# =========================================================
+
+@st.cache_data(
+    ttl=CACHE_TTL,
+    show_spinner=False,
+)
+def get_transcript(video_id):
+    """
+    Completely free transcript retrieval.
+
+    Order:
+
+        1. YouTube InnerTube Android
+        2. youtube-transcript-api
+
+    No external transcript API is used.
+    """
+
+    errors = []
+
+    # -----------------------------------------------------
+    # Primary: Android InnerTube
+    # -----------------------------------------------------
+
+    try:
+
+        transcript = get_transcript_innertube(
+            video_id
+        )
+
+        return transcript
+
+    except Exception as exc:
+
+        errors.append(
+            f"InnerTube: {exc}"
+        )
+
+    # -----------------------------------------------------
+    # Secondary: youtube-transcript-api
+    # -----------------------------------------------------
+
+    try:
+
+        transcript = get_transcript_library(
+            video_id
+        )
+
+        return transcript
+
+    except (
+        IpBlocked,
+        RequestBlocked,
+        PoTokenRequired,
+        TranscriptsDisabled,
+        NoTranscriptFound,
+        VideoUnavailable,
+        Exception,
+    ) as exc:
+
+        errors.append(
+            f"youtube-transcript-api: {exc}"
+        )
+
+    raise ValueError(
+        "Could not retrieve the YouTube transcript.\n\n"
+        + "\n".join(errors)
+        + "\n\n"
+        "YouTube may be blocking the current server IP, "
+        "or this particular video may require a "
+        "browser-generated Proof-of-Origin Token."
+    )
+
+
+# =========================================================
 # Subtitle utilities
 # =========================================================
 
 def is_non_speech(text):
     """
-    Detect subtitle lines that contain only music/sound
+    Detect subtitle lines containing only music/sound
     annotations.
 
-    These are preserved locally and are not sent to Gemini.
+    These are preserved locally and never sent to Gemini.
     """
 
     text = text.strip()
@@ -152,13 +1009,11 @@ def is_non_speech(text):
     if not text:
         return True
 
-    # Music symbols:
-    # ♪
-    # ♪♪♪
-    # [♪♪♪]
-    # (♫♫)
+    # Music symbols.
     if re.fullmatch(
-        r"[\[\(]?\s*(?:♪|♫|🎵|🎶)+\s*[\]\)]?",
+        r"[\[\(]?\s*"
+        r"(?:♪|♫|🎵|🎶)+"
+        r"\s*[\]\)]?",
         text,
     ):
         return True
@@ -183,271 +1038,641 @@ def is_non_speech(text):
 def make_batches(
     lines,
     max_chars=MAX_BATCH_CHARS,
+    max_lines=MAX_BATCH_LINES,
 ):
     """
-    Split subtitle lines by approximate character count.
+    Split subtitles using both character and line limits.
 
-    This is better than a fixed number of lines because
-    subtitle lengths vary substantially.
+    Returns lists of:
+
+        {
+            "id": global subtitle index,
+            "text": subtitle text,
+        }
     """
 
     batches = []
 
-    current_batch = []
+    current = []
     current_chars = 0
 
-    for line in lines:
+    for index, text in enumerate(lines):
 
-        line_chars = len(line)
+        line = {
+            "id": index,
+            "text": text,
+        }
 
-        if (
-            current_batch
-            and current_chars + line_chars > max_chars
-        ):
-            batches.append(current_batch)
+        line_chars = len(text)
 
-            current_batch = []
+        should_split = (
+            current
+            and (
+                current_chars + line_chars
+                > max_chars
+                or len(current)
+                >= max_lines
+            )
+        )
+
+        if should_split:
+
+            batches.append(
+                current
+            )
+
+            current = []
             current_chars = 0
 
-        current_batch.append(line)
+        current.append(line)
+
         current_chars += line_chars
 
-    if current_batch:
-        batches.append(current_batch)
+    if current:
+        batches.append(
+            current
+        )
 
     return batches
 
 
 # =========================================================
-# Gemini translation
+# Gemini API
 # =========================================================
 
-def translate_batch(
-    lines,
+def gemini_request(
+    items,
     target_language,
     source_language,
 ):
     """
-    Translate one subtitle batch.
-
-    Numeric IDs guarantee that the mapping between input
-    subtitles and output translations can be checked.
+    Make one structured Gemini translation request.
     """
 
-    translatable = []
+    input_text = "\n".join(
+        f'{item["id"]}: {item["text"]}'
+        for item in items
+    )
 
-    # Keeps original subtitle order.
-    result = [None] * len(lines)
+    prompt = f"""
+Translate the subtitle lines below from
+{source_language} to {target_language}.
+
+Each numbered entry is a separate subtitle.
+
+The subtitles may be part of a continuous conversation.
+
+Rules:
+
+- Return exactly one translation for every requested ID.
+- Keep every ID unchanged.
+- Never omit an ID.
+- Never invent an ID.
+- Never duplicate an ID.
+- Do not merge subtitles.
+- Do not split subtitles.
+- Preserve the original meaning.
+- Preserve conversational tone.
+- Preserve slang when appropriate.
+- Preserve names.
+- Preserve technical terminology.
+- Prefer natural subtitle wording over word-for-word translation.
+- Do not add explanations.
+- Do not add commentary.
+
+INPUT:
+
+{input_text}
+"""
+
+    response = client.models.generate_content(
+
+        model=MODEL,
+
+        contents=prompt,
+
+        config=types.GenerateContentConfig(
+
+            system_instruction=(
+                "You are a professional subtitle translator."
+            ),
+
+            # Force machine-readable output.
+            response_mime_type="application/json",
+
+            response_schema={
+                "type": "array",
+
+                "items": {
+
+                    "type": "object",
+
+                    "properties": {
+
+                        "id": {
+                            "type": "integer",
+                        },
+
+                        "translation": {
+                            "type": "string",
+                        },
+
+                    },
+
+                    "required": [
+                        "id",
+                        "translation",
+                    ],
+                },
+            },
+
+            thinking_config=types.ThinkingConfig(
+                thinking_level="minimal"
+            ),
+        ),
+    )
+
+    # -----------------------------------------------------
+    # Prefer SDK parsed output
+    # -----------------------------------------------------
+
+    parsed = getattr(
+        response,
+        "parsed",
+        None,
+    )
+
+    if parsed is not None:
+
+        # Depending on SDK version, parsed may be a list
+        # of dictionaries or model-like objects.
+        output = []
+
+        for item in parsed:
+
+            if isinstance(
+                item,
+                dict,
+            ):
+
+                output.append(
+                    {
+                        "id": int(item["id"]),
+                        "translation": str(
+                            item["translation"]
+                        ),
+                    }
+                )
+
+            else:
+
+                output.append(
+                    {
+                        "id": int(
+                            item.id
+                        ),
+                        "translation": str(
+                            item.translation
+                        ),
+                    }
+                )
+
+        return output
+
+    # -----------------------------------------------------
+    # Fallback: parse response text
+    # -----------------------------------------------------
+
+    text = getattr(
+        response,
+        "text",
+        None,
+    )
+
+    if not text:
+
+        raise ValueError(
+            "Gemini returned no structured output."
+        )
+
+    raw = json.loads(
+        text
+    )
+
+    if not isinstance(
+        raw,
+        list,
+    ):
+
+        raise ValueError(
+            "Gemini returned an unexpected JSON structure."
+        )
+
+    return [
+        {
+            "id": int(item["id"]),
+            "translation": str(
+                item["translation"]
+            ),
+        }
+        for item in raw
+    ]
+
+
+# =========================================================
+# Validation
+# =========================================================
+
+def validate_translation_response(
+    translated,
+    expected_ids,
+):
+    """
+    Validate the returned subtitle IDs.
+
+    Returns:
+        valid translations
+        missing IDs
+    """
+
+    valid = {}
+
+    counts = {}
+
+    for item in translated:
+
+        item_id = item.get(
+            "id"
+        )
+
+        counts[item_id] = (
+            counts.get(
+                item_id,
+                0,
+            )
+            + 1
+        )
+
+    for item in translated:
+
+        item_id = item.get(
+            "id"
+        )
+
+        translation = item.get(
+            "translation"
+        )
+
+        # Ignore invalid IDs.
+        if item_id not in expected_ids:
+            continue
+
+        # Ignore duplicate IDs.
+        if counts[item_id] != 1:
+            continue
+
+        if not isinstance(
+            translation,
+            str,
+        ):
+            continue
+
+        valid[item_id] = translation
+
+    missing = (
+        set(expected_ids)
+        - set(valid)
+    )
+
+    return valid, missing
+
+
+# =========================================================
+# Translation of one batch
+# =========================================================
+
+def translate_batch(
+    batch,
+    all_lines,
+    target_language,
+    source_language,
+):
+    """
+    Translate one batch.
+
+    Important difference from the old implementation:
+
+    If Gemini returns 99/100 subtitles correctly, we KEEP
+    those 99 and request only the missing subtitle(s).
+    """
+
+    result = [None] * len(batch)
 
     # -----------------------------------------------------
     # Separate non-speech lines
     # -----------------------------------------------------
 
-    for i, line in enumerate(lines):
+    translatable = []
 
-        if is_non_speech(line):
+    for local_index, item in enumerate(batch):
 
-            # No API call needed.
-            result[i] = line
+        if is_non_speech(
+            item["text"]
+        ):
+
+            result[local_index] = (
+                item["text"]
+            )
 
         else:
 
             translatable.append(
                 {
-                    "id": i,
-                    "text": line,
+                    "local_index": local_index,
+                    "id": item["id"],
+                    "text": item["text"],
                 }
             )
 
-    # Nothing needs translation.
     if not translatable:
         return result
 
     # -----------------------------------------------------
-    # Compact input
+    # Build contextual items
     # -----------------------------------------------------
 
-    input_text = "\n".join(
-        f'{item["id"]}: {item["text"]}'
-        for item in translatable
+    batch_ids = {
+        item["id"]
+        for item in batch
+    }
+
+    first_id = batch[0]["id"]
+    last_id = batch[-1]["id"]
+
+    context_before = []
+
+    start_context = max(
+        0,
+        first_id - CONTEXT_LINES,
     )
 
-    prompt = f"""
-Translate these subtitle lines from {source_language} to {target_language}.
+    for index in range(
+        start_context,
+        first_id,
+    ):
 
-Each numbered line is a separate subtitle.
+        # Do not send context that is part of the
+        # current output batch.
+        if index in batch_ids:
+            continue
 
-Rules:
-- Return exactly one translation for every ID.
-- Keep every ID unchanged.
-- Do not omit, merge, split, or duplicate subtitles.
-- Preserve conversational context, tone, slang, names and terminology.
-- Make the translation natural for subtitles.
-- Output no explanations.
+        context_before.append(
+            {
+                "id": index,
+                "text": all_lines[index],
+            }
+        )
 
-INPUT:
-{input_text}
-"""
+    context_after = []
+
+    end_context = min(
+        len(all_lines),
+        last_id + CONTEXT_LINES + 1,
+    )
+
+    for index in range(
+        last_id + 1,
+        end_context,
+    ):
+
+        if index in batch_ids:
+            continue
+
+        context_after.append(
+            {
+                "id": index,
+                "text": all_lines[index],
+            }
+        )
+
+    # -----------------------------------------------------
+    # Main request
+    # -----------------------------------------------------
+
+    expected_ids = {
+        item["id"]
+        for item in translatable
+    }
+
+    translated_by_id = {}
 
     last_error = None
 
-    # -----------------------------------------------------
-    # Retry
-    # -----------------------------------------------------
-
-    for _ in range(MAX_TRANSLATION_RETRIES):
+    for attempt in range(
+        MAX_TRANSLATION_RETRIES
+    ):
 
         try:
 
-            response = client.models.generate_content(
-                model=MODEL,
-                contents=prompt,
+            # -------------------------------------------------
+            # We deliberately do NOT ask Gemini to translate
+            # the context lines.
+            # -------------------------------------------------
 
-                config=types.GenerateContentConfig(
-
-                    system_instruction=(
-                        "You are a professional subtitle translator."
-                    ),
-
-                    # Force JSON output.
-                    response_mime_type="application/json",
-
-                    # Require:
-                    #
-                    # [
-                    #   {"id": 0, "translation": "..."},
-                    #   {"id": 1, "translation": "..."}
-                    # ]
-                    response_schema={
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {
-                                    "type": "integer"
-                                },
-                                "translation": {
-                                    "type": "string"
-                                },
-                            },
-                            "required": [
-                                "id",
-                                "translation",
-                            ],
-                        },
-                    },
-
-                    # Translation usually does not require
-                    # extensive reasoning.
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level="minimal"
-                    ),
-                ),
+            output_items = gemini_request(
+                context_before
+                + translatable
+                + context_after,
+                target_language,
+                source_language,
             )
 
-            translated = response.parsed
-
-            if not translated:
-                raise ValueError(
-                    "Gemini returned an empty response."
+            valid, missing = (
+                validate_translation_response(
+                    output_items,
+                    expected_ids,
                 )
+            )
+
+            translated_by_id.update(
+                valid
+            )
+
+            if not missing:
+                break
 
             # -------------------------------------------------
-            # Validate IDs
+            # Repair missing items only
             # -------------------------------------------------
 
-            expected_ids = {
-                item["id"]
+            missing_items = [
+                item
                 for item in translatable
-            }
-
-            returned_ids = [
-                item["id"]
-                for item in translated
+                if item["id"] in missing
             ]
 
-            returned_id_set = set(
-                returned_ids
-            )
-
-            missing_ids = (
-                expected_ids -
-                returned_id_set
-            )
-
-            extra_ids = (
-                returned_id_set -
-                expected_ids
-            )
-
-            duplicate_ids = {
-                item_id
-                for item_id in returned_ids
-                if returned_ids.count(item_id) > 1
-            }
-
-            if missing_ids:
-                raise ValueError(
-                    "Gemini omitted subtitle IDs: "
-                    f"{sorted(missing_ids)}"
-                )
-
-            if extra_ids:
-                raise ValueError(
-                    "Gemini returned unexpected IDs: "
-                    f"{sorted(extra_ids)}"
-                )
-
-            if duplicate_ids:
-                raise ValueError(
-                    "Gemini returned duplicate IDs: "
-                    f"{sorted(duplicate_ids)}"
-                )
-
-            if len(translated) != len(translatable):
-                raise ValueError(
-                    "Gemini returned "
-                    f"{len(translated)} translations "
-                    f"for {len(translatable)} subtitles."
-                )
-
-            # -------------------------------------------------
-            # Reconstruct original order
-            # -------------------------------------------------
-
-            translated_by_id = {
-                item["id"]: item["translation"]
-                for item in translated
-            }
-
-            for item in translatable:
-
-                index = item["id"]
-
-                result[index] = (
-                    translated_by_id[index]
-                )
-
-            # Final sanity check.
-            if any(
-                translation is None
-                for translation in result
+            for repair_attempt in range(
+                MAX_REPAIR_RETRIES
             ):
-                raise ValueError(
-                    "Some subtitle translations are missing."
+
+                if not missing_items:
+                    break
+
+                try:
+
+                    # For a repair request, include a very small
+                    # amount of surrounding context.
+                    repair_items = []
+
+                    for item in missing_items:
+
+                        item_id = item["id"]
+
+                        before_id = item_id - 1
+                        after_id = item_id + 1
+
+                        if (
+                            before_id >= 0
+                            and before_id not in expected_ids
+                        ):
+                            repair_items.append(
+                                {
+                                    "id": before_id,
+                                    "text": all_lines[
+                                        before_id
+                                    ],
+                                }
+                            )
+
+                        repair_items.append(
+                            item
+                        )
+
+                        if (
+                            after_id < len(all_lines)
+                            and after_id not in expected_ids
+                        ):
+                            repair_items.append(
+                                {
+                                    "id": after_id,
+                                    "text": all_lines[
+                                        after_id
+                                    ],
+                                }
+                            )
+
+                    repaired = gemini_request(
+                        repair_items,
+                        target_language,
+                        source_language,
+                    )
+
+                    repaired_valid, remaining = (
+                        validate_translation_response(
+                            repaired,
+                            {
+                                item["id"]
+                                for item in missing_items
+                            },
+                        )
+                    )
+
+                    translated_by_id.update(
+                        repaired_valid
+                    )
+
+                    missing_items = [
+                        item
+                        for item in missing_items
+                        if item["id"]
+                        not in translated_by_id
+                    ]
+
+                    if not missing_items:
+                        break
+
+                except Exception as exc:
+
+                    last_error = exc
+
+                    # Small delay before repair.
+                    time.sleep(
+                        0.5
+                        * (
+                            2 ** repair_attempt
+                        )
+                    )
+
+            # Check again after repair.
+            remaining = (
+                expected_ids
+                - set(translated_by_id)
+            )
+
+            if not remaining:
+                break
+
+            last_error = ValueError(
+                "Gemini omitted subtitle IDs: "
+                f"{sorted(remaining)}"
+            )
+
+        except Exception as exc:
+
+            last_error = exc
+
+            if attempt < (
+                MAX_TRANSLATION_RETRIES - 1
+            ):
+
+                # Exponential backoff.
+                time.sleep(
+                    0.75
+                    * (
+                        2 ** attempt
+                    )
                 )
 
-            return result
+    # -----------------------------------------------------
+    # Final validation
+    # -----------------------------------------------------
 
-        except Exception as e:
-
-            last_error = e
-
-    raise ValueError(
-        "Translation failed after "
-        f"{MAX_TRANSLATION_RETRIES} attempts: "
-        f"{last_error}"
+    missing = (
+        expected_ids
+        - set(translated_by_id)
     )
+
+    if missing:
+
+        raise ValueError(
+            "Gemini could not translate subtitle IDs: "
+            f"{sorted(missing)}\n\n"
+            f"Last error: {last_error}"
+        )
+
+    # -----------------------------------------------------
+    # Restore local batch order
+    # -----------------------------------------------------
+
+    for item in translatable:
+
+        result[
+            item["local_index"]
+        ] = translated_by_id[
+            item["id"]
+        ]
+
+    if any(
+        value is None
+        for value in result
+    ):
+
+        raise ValueError(
+            "Internal error: a subtitle translation "
+            "was not reconstructed correctly."
+        )
+
+    return result
 
 
 # =========================================================
@@ -459,50 +1684,64 @@ def translate_transcript(
     target_language,
 ):
     """
-    Translate the complete transcript.
-
-    Source language is obtained from YouTube.
+    Translate an entire transcript while retaining source
+    subtitle segmentation.
     """
 
-    lines = [
+    all_lines = [
         item["text"]
         for item in transcript["lines"]
     ]
 
-    total = len(lines)
-
-    if total == 0:
+    if not all_lines:
         return []
 
-    # YouTube already provides this.
-    source_language = transcript["language"]
+    source_language = transcript[
+        "language"
+    ]
 
     st.info(
         f"Source language: **{source_language}**"
     )
 
     # -----------------------------------------------------
-    # Create batches
+    # Make batches
     # -----------------------------------------------------
 
     batches = make_batches(
-        lines,
-        MAX_BATCH_CHARS,
+        all_lines,
+        max_chars=MAX_BATCH_CHARS,
+        max_lines=MAX_BATCH_LINES,
     )
 
-    total_batches = len(batches)
+    total_batches = len(
+        batches
+    )
 
     st.caption(
-        f"Using {total_batches} translation batches."
+        f"Using {total_batches} translation batches "
+        f"with up to {CONTEXT_LINES} context lines around "
+        f"each batch."
     )
 
     results = []
 
-    progress = st.progress(0)
+    progress = st.progress(
+        0
+    )
 
     # -----------------------------------------------------
-    # Translate
+    # Translate sequentially
     # -----------------------------------------------------
+
+    # We intentionally keep this sequential.
+    #
+    # Parallel requests are faster, but they are also much
+    # more likely to trigger API rate limits on a free-tier
+    # hobby application.
+    #
+    # With your ~5 uses/day workload, reliability is more
+    # valuable than squeezing a few seconds out of a request.
 
     for batch_number, batch in enumerate(
         batches,
@@ -511,35 +1750,56 @@ def translate_transcript(
 
         translations = translate_batch(
             batch,
+            all_lines,
             target_language,
             source_language,
         )
 
-        if len(translations) != len(batch):
-            raise ValueError(
-                "Translation count does not match "
-                "the number of subtitle lines."
-            )
-
-        for original, translation in zip(
+        for item, translation in zip(
             batch,
             translations,
         ):
 
             results.append(
                 {
-                    "original": original,
+                    "original": item["text"],
                     "translation": translation,
                 }
             )
 
         progress.progress(
-            batch_number / total_batches
+            batch_number
+            / total_batches
         )
 
     progress.empty()
 
     return results
+
+
+# =========================================================
+# Cached translation
+# =========================================================
+
+@st.cache_data(
+    ttl=CACHE_TTL,
+    show_spinner=False,
+)
+def translate_cached(
+    transcript,
+    target_language,
+):
+    """
+    Cache completed translations.
+
+    Repeating the same video + language combination during
+    the cache lifetime does not consume another Gemini call.
+    """
+
+    return translate_transcript(
+        transcript,
+        target_language,
+    )
 
 
 # =========================================================
@@ -689,9 +1949,6 @@ export default function(component) {
         original.className =
             "original";
 
-        // textContent is intentionally used here instead
-        // of innerHTML. This prevents transcript/LLM output
-        // from being interpreted as HTML.
         original.textContent =
             item.original;
 
@@ -731,18 +1988,11 @@ export default function(component) {
 
     async function copyRichText() {
 
-        /*
-         * We deliberately build the clipboard content from
-         * the DOM rather than directly inserting LLM output
-         * into HTML.
-         */
-
         const paragraphs = [];
 
 
         for (const item of data.items) {
 
-            // Escape HTML-sensitive characters.
             const original =
                 escapeHtml(
                     item.original
@@ -953,7 +2203,7 @@ export default function(component) {
 """
 
 
-# Register the V2 component once.
+# Register the component once.
 rich_text_component = (
     st.components.v2.component(
         name="youtube_translator_rich_text",
@@ -966,13 +2216,7 @@ rich_text_component = (
 
 def show_rich_result(translated):
     """
-    Render translated subtitles using the Streamlit V2
-    component.
-
-    The component:
-        - renders the result
-        - keeps the Copy button at the top
-        - copies rich HTML + plain text
+    Render translated subtitles.
     """
 
     rich_text_component(
@@ -1062,7 +2306,7 @@ if translate_button:
     try:
 
         # -------------------------------------------------
-        # Get transcript
+        # Transcript
         # -------------------------------------------------
 
         with st.spinner(
@@ -1098,14 +2342,14 @@ if translate_button:
 
 
         # -------------------------------------------------
-        # Translate
+        # Translation
         # -------------------------------------------------
 
         with st.spinner(
             f"Translating to {target_language}..."
         ):
 
-            translated = translate_transcript(
+            translated = translate_cached(
                 transcript,
                 LANGUAGES[target_language],
             )
@@ -1123,10 +2367,6 @@ if translate_button:
             "Result"
         )
 
-
-        # -------------------------------------------------
-        # Rich result with top copy button
-        # -------------------------------------------------
 
         show_rich_result(
             translated
