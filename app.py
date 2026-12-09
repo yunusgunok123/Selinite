@@ -23,7 +23,32 @@ st.set_page_config(
 
 MODEL = "gemini-3.1-flash-lite"
 
-CACHE_TTL = 60 * 60 * 24
+
+# =========================================================
+# Gemini client
+# =========================================================
+
+def create_client():
+    api_key = None
+
+    try:
+        api_key = st.secrets.get("GEMINI_API_KEY")
+    except Exception:
+        pass
+
+    if not api_key:
+        api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        api_key = os.getenv("GOOGLE_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY is missing. Add it to your "
+            "Streamlit app secrets."
+        )
+
+    return genai.Client(api_key=api_key)
 
 
 # =========================================================
@@ -50,972 +75,345 @@ LANGUAGES = {
 
 
 # =========================================================
-# Gemini client
+# Helpers
 # =========================================================
 
-def get_api_key():
-    """
-    Read the Gemini API key from Streamlit Secrets or
-    environment variables.
-    """
-
-    try:
-        api_key = st.secrets.get(
-            "GEMINI_API_KEY"
-        )
-
-        if api_key:
-            return api_key
-
-    except Exception:
-        pass
-
-    api_key = os.getenv(
-        "GEMINI_API_KEY"
-    )
-
-    if api_key:
-        return api_key
-
-    api_key = os.getenv(
-        "GOOGLE_API_KEY"
-    )
-
-    if api_key:
-        return api_key
-
-    raise ValueError(
-        "GEMINI_API_KEY is missing. Add it to the "
-        "Streamlit app secrets."
-    )
-
-
-def create_client():
-    return genai.Client(
-        api_key=get_api_key()
-    )
-
-
-# =========================================================
-# YouTube URL handling
-# =========================================================
-
-def extract_video_id(url):
-    """
-    Extract an 11-character YouTube video ID.
-
-    Supported formats:
-
-    youtube.com/watch?v=
-    youtu.be/
-    youtube.com/embed/
-    youtube.com/shorts/
-    youtube.com/live/
-    """
-
-    if not isinstance(url, str):
-        return None
-
+def clean_youtube_url(url):
     url = url.strip()
 
-    patterns = [
-        (
-            r"(?:youtube\.com/watch\?"
-            r"(?:[^#]*&)?v=)"
-            r"([A-Za-z0-9_-]{11})"
-        ),
-        (
-            r"(?:youtu\.be/)"
-            r"([A-Za-z0-9_-]{11})"
-        ),
-        (
-            r"(?:youtube\.com/embed/)"
-            r"([A-Za-z0-9_-]{11})"
-        ),
-        (
-            r"(?:youtube\.com/shorts/)"
-            r"([A-Za-z0-9_-]{11})"
-        ),
-        (
-            r"(?:youtube\.com/live/)"
-            r"([A-Za-z0-9_-]{11})"
-        ),
-    ]
-
-    for pattern in patterns:
-        match = re.search(
-            pattern,
-            url,
-            flags=re.IGNORECASE,
-        )
-
-        if match:
-            return match.group(1)
-
-    return None
-
-
-def canonical_youtube_url(url):
-    """
-    Convert the submitted URL to a standard YouTube
-    watch URL.
-    """
-
-    video_id = extract_video_id(
-        url
+    pattern = re.compile(
+        r"^(https?://)?"
+        r"(www\.)?"
+        r"(youtube\.com|youtu\.be)/"
     )
 
-    if not video_id:
-        raise ValueError(
-            "Invalid YouTube URL."
-        )
+    if not pattern.search(url):
+        raise ValueError("Enter a valid public YouTube URL.")
 
-    return (
-        "https://www.youtube.com/watch"
-        f"?v={video_id}"
-    )
+    return url
 
 
-# =========================================================
-# Gemini output handling
-# =========================================================
+def extract_response_text(response):
+    """Support different response formats returned by the SDK."""
 
-def remove_json_fences(text):
-    """
-    Remove optional Markdown JSON fences.
-    """
+    if isinstance(response, str):
+        return response
 
-    if not text:
-        raise ValueError(
-            "Gemini returned an empty response."
-        )
+    text = getattr(response, "text", None)
 
-    text = text.strip()
+    if text:
+        return text
 
-    text = re.sub(
+    outputs = getattr(response, "outputs", None)
+
+    if outputs:
+        collected = []
+
+        for output in outputs:
+            output_text = getattr(output, "text", None)
+
+            if output_text:
+                collected.append(output_text)
+
+            content = getattr(output, "content", None)
+
+            if isinstance(content, str):
+                collected.append(content)
+
+            elif content:
+                for part in content:
+                    part_text = getattr(part, "text", None)
+
+                    if part_text:
+                        collected.append(part_text)
+
+        if collected:
+            return "\n".join(collected)
+
+    raise ValueError("Gemini returned an empty response.")
+
+
+def parse_json_response(response_text):
+    response_text = response_text.strip()
+
+    # Remove Markdown code fences if Gemini added them.
+    response_text = re.sub(
         r"^```(?:json)?\s*",
         "",
-        text,
+        response_text,
         flags=re.IGNORECASE,
     )
 
-    text = re.sub(
+    response_text = re.sub(
         r"\s*```$",
         "",
-        text,
-    )
-
-    return text.strip()
-
-
-def parse_json_response(text):
-    """
-    Parse Gemini's JSON response.
-
-    If Gemini adds text outside the JSON object,
-    extract the outermost object.
-    """
-
-    text = remove_json_fences(
-        text
+        response_text,
     )
 
     try:
-        return json.loads(
-            text
-        )
+        return json.loads(response_text)
 
     except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
+        # Try extracting the outermost JSON object.
+        start = response_text.find("{")
+        end = response_text.rfind("}")
 
-        if (
-            start == -1
-            or end == -1
-            or end <= start
-        ):
+        if start == -1 or end == -1 or end <= start:
             raise ValueError(
-                "Gemini did not return valid JSON."
+                "Gemini did not return valid translation data."
             )
 
         try:
-            return json.loads(
-                text[start:end + 1]
-            )
+            return json.loads(response_text[start:end + 1])
 
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError as error:
             raise ValueError(
-                "Gemini returned incomplete JSON. "
-                "The video may be too long for one "
-                "response."
-            ) from exc
+                "Gemini returned malformed JSON."
+            ) from error
 
 
-def validate_result(data):
-    """
-    Validate and normalize Gemini's response.
-    """
-
+def validate_translation_data(data):
     if not isinstance(data, dict):
+        raise ValueError("Invalid response structure.")
+
+    items = data.get("items")
+
+    if not isinstance(items, list) or not items:
         raise ValueError(
-            "Gemini returned an unexpected result."
+            "No spoken subtitle sections were found."
         )
 
-    source_language = str(
-        data.get(
-            "source_language",
-            "Unknown",
-        )
-    ).strip()
+    cleaned_items = []
 
-    raw_items = data.get(
-        "items"
-    )
-
-    if not isinstance(raw_items, list):
-        raise ValueError(
-            "Gemini did not return subtitle items."
-        )
-
-    items = []
-
-    for raw_item in raw_items:
-        if not isinstance(
-            raw_item,
-            dict,
-        ):
+    for item in items:
+        if not isinstance(item, dict):
             continue
 
-        original = raw_item.get(
-            "original"
-        )
+        original = str(item.get("original", "")).strip()
+        translation = str(item.get("translation", "")).strip()
 
-        translation = raw_item.get(
-            "translation"
-        )
-
-        if not isinstance(
-            original,
-            str,
-        ):
+        if not original and not translation:
             continue
 
-        if not isinstance(
-            translation,
-            str,
-        ):
-            continue
-
-        original = original.strip()
-        translation = translation.strip()
-
-        if not original:
-            continue
-
-        if not translation:
-            continue
-
-        items.append(
+        cleaned_items.append(
             {
                 "original": original,
                 "translation": translation,
             }
         )
 
-    if not items:
+    if not cleaned_items:
         raise ValueError(
-            "No spoken transcript could be extracted. "
-            "The video may be private, age-restricted, "
-            "unavailable, silent, or unsupported."
+            "No valid subtitle sections were returned."
         )
 
     return {
-        "source_language": source_language,
-        "items": items,
+        "source_language": str(
+            data.get("source_language", "Unknown")
+        ),
+        "items": cleaned_items,
     }
 
 
 # =========================================================
-# Gemini video translation
+# Translation
 # =========================================================
 
-@st.cache_data(
-    ttl=CACHE_TTL,
-    show_spinner=False,
-)
-def translate_youtube_video(
-    youtube_url,
-    target_language,
-):
-    """
-    Send a public YouTube URL directly to Gemini.
-
-    The Streamlit server does not download the video or
-    contact the YouTube transcript endpoints.
-    """
-
+@st.cache_data(show_spinner=False)
+def translate_video(youtube_url, target_language):
     client = create_client()
 
     prompt = f"""
-Transcribe the complete spoken content of this video and
-translate it into {target_language}.
+Transcribe the complete spoken content of this video and translate it
+to {target_language}.
 
-Return only one valid JSON object with this structure:
+Return only valid JSON with exactly this structure:
 
 {{
-  "source_language": "detected source language",
+  "source_language": "detected language",
   "items": [
     {{
-      "original": "original spoken subtitle",
-      "translation": "translation into {target_language}"
+      "original": "original spoken text",
+      "translation": "translated text"
     }}
   ]
 }}
 
 Rules:
-
-- Transcribe all spoken content in chronological order.
-- Do not summarize.
-- Do not omit spoken sentences.
-- Do not invent content.
-- Divide the speech into natural subtitle-sized segments.
-- Each original segment must have one matching translation.
-- Preserve names and technical terminology.
-- Preserve conversational tone and slang.
+- Preserve chronological order.
+- Use natural subtitle-sized sections.
+- Do not summarize the video.
+- Do not omit spoken content.
+- Preserve names, terminology, tone, and slang.
 - Ignore music-only and sound-effect-only sections.
 - Do not include timestamps.
 - Do not include Markdown.
-- Do not include code fences.
-- Do not add explanations outside the JSON.
-- If the source is already {target_language}, repeat the
-  original text in the translation field.
+- Do not include explanations outside the JSON.
+- If the original is already in {target_language}, repeat it as the
+  translation.
 """
 
-    try:
-        interaction = client.interactions.create(
-            model=MODEL,
-            input=[
-                {
-                    "type": "video",
-                    "uri": youtube_url,
-                },
-                {
-                    "type": "text",
-                    "text": prompt,
-                },
-            ],
-        )
-
-    except Exception as exc:
-        message = str(exc)
-        lower_message = message.lower()
-
-        if (
-            "429" in message
-            or "resource_exhausted" in lower_message
-            or "quota" in lower_message
-            or "rate limit" in lower_message
-        ):
-            raise ValueError(
-                "The Gemini free quota is temporarily "
-                "exhausted. Wait for the quota to reset "
-                "and try again."
-            ) from exc
-
-        if (
-            "403" in message
-            or "permission_denied" in lower_message
-            or "permission" in lower_message
-        ):
-            raise ValueError(
-                "Gemini rejected the request. Check that "
-                "the API key is valid and that the Gemini "
-                "API is enabled."
-            ) from exc
-
-        if (
-            "404" in message
-            or "not_found" in lower_message
-            or "not found" in lower_message
-        ):
-            raise ValueError(
-                "Gemini 3.1 Flash-Lite or the YouTube "
-                "video could not be found. Make sure the "
-                "video is public and the google-genai "
-                "package is current."
-            ) from exc
-
-        if (
-            "youtube" in lower_message
-            and (
-                "unsupported" in lower_message
-                or "invalid" in lower_message
-            )
-        ):
-            raise ValueError(
-                "Gemini could not access this YouTube "
-                "video. It may be private, restricted, "
-                "region-blocked, or unavailable."
-            ) from exc
-
-        raise ValueError(
-            "Gemini could not process the video:\n\n"
-            f"{message}"
-        ) from exc
-
-    response_text = getattr(
-        interaction,
-        "output_text",
-        None,
+    response = client.interactions.create(
+        model=MODEL,
+        input=[
+            {
+                "type": "video",
+                "uri": youtube_url,
+            },
+            {
+                "type": "text",
+                "text": prompt,
+            },
+        ],
     )
 
-    if not response_text:
-        raise ValueError(
-            "Gemini returned no transcript. The video "
-            "may be private, restricted, unavailable, "
-            "or too long."
-        )
+    response_text = extract_response_text(response)
+    data = parse_json_response(response_text)
 
-    data = parse_json_response(
-        response_text
-    )
-
-    return validate_result(
-        data
-    )
+    return validate_translation_data(data)
 
 
 # =========================================================
-# Text export
+# Subtitle display
 # =========================================================
 
-def make_plain_text(items):
-    """
-    Produce text with the original line followed by its
-    translation.
-    """
-
-    return "\n\n".join(
-        (
-            item["original"]
-            + "\n"
-            + item["translation"]
-        )
-        for item in items
+def render_translation(data):
+    source_language = html.escape(
+        data.get("source_language", "Unknown")
     )
 
+    subtitle_sections = []
 
-def make_html_document(items):
-    """
-    Produce an HTML document containing rich text.
-    """
+    for item in data["items"]:
+        original = html.escape(item["original"])
+        translation = html.escape(item["translation"])
 
-    paragraphs = []
+        original = original.replace("\n", "<br>")
+        translation = translation.replace("\n", "<br>")
 
-    for item in items:
-        original = html.escape(
-            item["original"]
+        subtitle_sections.append(
+            f"""
+            <section class="subtitle-section">
+                <div class="original-text">
+                    {original}
+                </div>
+
+                <div class="translated-text">
+                    <em>{translation}</em>
+                </div>
+            </section>
+            """
         )
 
-        translation = html.escape(
-            item["translation"]
-        )
+    subtitles_html = "\n".join(subtitle_sections)
 
-        paragraphs.append(
-            "<p>"
-            f"<i>{original}</i><br>"
-            f"{translation}"
-            "</p>"
-        )
+    page = f"""
+    <div id="translation-root">
+        <style>
+            #translation-root {{
+                font-family:
+                    -apple-system,
+                    BlinkMacSystemFont,
+                    "Segoe UI",
+                    sans-serif;
+                color: #1f2937;
+                line-height: 1.55;
+                padding: 4px;
+            }}
 
-    body = "\n".join(
-        paragraphs
-    )
+            #translation-root .language-info {{
+                color: #6b7280;
+                font-size: 0.9rem;
+                margin-bottom: 14px;
+            }}
 
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Translated transcript</title>
+            #translation-root .subtitle-section {{
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
+                margin-bottom: 12px;
+                padding: 14px 16px;
+            }}
 
-<style>
-body {{
-    font-family:
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        Arial,
-        sans-serif;
+            #translation-root .original-text {{
+                color: #111827;
+                font-size: 1rem;
+                margin-bottom: 8px;
+            }}
 
-    max-width: 900px;
-    margin: 40px auto;
-    padding: 0 20px;
-    line-height: 1.55;
-}}
+            #translation-root .translated-text {{
+                color: #2563eb;
+                font-size: 1rem;
+                border-top: 1px solid #f0f1f3;
+                padding-top: 8px;
+            }}
 
-p {{
-    margin-bottom: 20px;
-}}
-</style>
-</head>
+            #translation-root .translated-text em {{
+                font-style: italic;
+            }}
 
-<body>
-{body}
-</body>
-</html>
-"""
+            @media (prefers-color-scheme: dark) {{
+                #translation-root {{
+                    color: #e5e7eb;
+                }}
 
+                #translation-root .language-info {{
+                    color: #9ca3af;
+                }}
 
-# =========================================================
-# Rich result component
-# =========================================================
+                #translation-root .subtitle-section {{
+                    background: #111827;
+                    border-color: #374151;
+                }}
 
-def show_rich_result(items):
-    """
-    Display translated subtitles with a rich-text copy
-    button.
-    """
+                #translation-root .original-text {{
+                    color: #f3f4f6;
+                }}
 
-    serialized_items = json.dumps(
-        items,
-        ensure_ascii=False,
-    )
+                #translation-root .translated-text {{
+                    color: #60a5fa;
+                    border-top-color: #374151;
+                }}
+            }}
+        </style>
 
-    # Prevent a subtitle from closing the script element.
-    serialized_items = serialized_items.replace(
-        "</",
-        "<\\/",
-    )
+        <div class="language-info">
+            Detected source language: {source_language}
+        </div>
 
-    component_html = f"""
-<div id="translator-root">
-
-    <div class="toolbar">
-        <button
-            id="copy-button"
-            type="button"
-        >
-            Copy
-        </button>
+        {subtitles_html}
     </div>
+    """
 
-    <div id="transcript"></div>
-
-</div>
-
-<style>
-#translator-root {{
-    font-family:
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        sans-serif;
-
-    color: #262730;
-    width: 100%;
-}}
-
-.toolbar {{
-    position: sticky;
-    top: 0;
-    z-index: 10;
-
-    display: flex;
-    justify-content: flex-end;
-
-    padding: 4px 0 12px 0;
-    background: white;
-}}
-
-#copy-button {{
-    border: 1px solid #d6d6d6;
-    border-radius: 8px;
-
-    background: white;
-    color: #262730;
-
-    padding: 7px 14px;
-
-    font-size: 14px;
-    font-weight: 500;
-
-    cursor: pointer;
-}}
-
-#copy-button:hover {{
-    background: #f0f2f6;
-}}
-
-#copy-button:active {{
-    transform: translateY(1px);
-}}
-
-#copy-button.success {{
-    color: #138a36;
-    border-color: #138a36;
-}}
-
-#copy-button.error {{
-    color: #d32f2f;
-    border-color: #d32f2f;
-}}
-
-.subtitle-pair {{
-    margin-bottom: 20px;
-}}
-
-.original {{
-    margin-bottom: 4px;
-
-    font-style: italic;
-    line-height: 1.55;
-}}
-
-.translation {{
-    line-height: 1.55;
-}}
-
-@media (prefers-color-scheme: dark) {{
-    #translator-root {{
-        color: #fafafa;
-    }}
-
-    .toolbar {{
-        background: #0e1117;
-    }}
-
-    #copy-button {{
-        background: #0e1117;
-        color: #fafafa;
-        border-color: #555;
-    }}
-
-    #copy-button:hover {{
-        background: #262730;
-    }}
-}}
-</style>
-
-<script>
-(function() {{
-
-    const items = {serialized_items};
-
-    const root =
-        document.getElementById(
-            "translator-root"
-        );
-
-    const transcript =
-        root.querySelector(
-            "#transcript"
-        );
-
-    const copyButton =
-        root.querySelector(
-            "#copy-button"
-        );
-
-
-    // -------------------------------------------------
-    // Render subtitles safely
-    // -------------------------------------------------
-
-    const fragment =
-        document.createDocumentFragment();
-
-    for (const item of items) {{
-
-        const pair =
-            document.createElement("div");
-
-        pair.className =
-            "subtitle-pair";
-
-
-        const original =
-            document.createElement("div");
-
-        original.className =
-            "original";
-
-        original.textContent =
-            item.original;
-
-
-        const translation =
-            document.createElement("div");
-
-        translation.className =
-            "translation";
-
-        translation.textContent =
-            item.translation;
-
-
-        pair.appendChild(
-            original
-        );
-
-        pair.appendChild(
-            translation
-        );
-
-        fragment.appendChild(
-            pair
-        );
-    }}
-
-    transcript.appendChild(
-        fragment
-    );
-
-
-    // -------------------------------------------------
-    // Helpers
-    // -------------------------------------------------
-
-    function escapeHtml(value) {{
-
-        return String(value)
-            .replace(
-                /&/g,
-                "&amp;"
-            )
-            .replace(
-                /</g,
-                "&lt;"
-            )
-            .replace(
-                />/g,
-                "&gt;"
-            )
-            .replace(
-                /"/g,
-                "&quot;"
-            )
-            .replace(
-                /'/g,
-                "&#039;"
-            );
-    }}
-
-
-    function showStatus(
-        text,
-        className
-    ) {{
-
-        const previous =
-            copyButton.textContent;
-
-        copyButton.textContent =
-            text;
-
-        copyButton.classList.add(
-            className
-        );
-
-        setTimeout(
-            () => {{
-
-                copyButton.textContent =
-                    previous;
-
-                copyButton.classList.remove(
-                    className
-                );
-
-            }},
-            1600
-        );
-    }}
-
-
-    // -------------------------------------------------
-    // Copy transcript
-    // -------------------------------------------------
-
-    async function copyResult() {{
-
-        const htmlParagraphs =
-            items.map(
-                item =>
-                    "<p><i>"
-                    + escapeHtml(
-                        item.original
-                    )
-                    + "</i><br>"
-                    + escapeHtml(
-                        item.translation
-                    )
-                    + "</p>"
-            );
-
-        const htmlText =
-            htmlParagraphs.join("");
-
-        const plainText =
-            items
-            .map(
-                item =>
-                    item.original
-                    + "\\n"
-                    + item.translation
-            )
-            .join(
-                "\\n\\n"
-            );
-
-        try {{
-
-            if (
-                navigator.clipboard
-                && window.ClipboardItem
-            ) {{
-
-                const clipboardItem =
-                    new ClipboardItem({{
-
-                        "text/html":
-                            new Blob(
-                                [htmlText],
-                                {{
-                                    type:
-                                        "text/html"
-                                }}
-                            ),
-
-                        "text/plain":
-                            new Blob(
-                                [plainText],
-                                {{
-                                    type:
-                                        "text/plain"
-                                }}
-                            )
-                    }});
-
-                await navigator.clipboard.write(
-                    [clipboardItem]
-                );
-
-            }} else {{
-
-                await navigator.clipboard.writeText(
-                    plainText
-                );
-            }}
-
-            showStatus(
-                "Copied",
-                "success"
-            );
-
-        }} catch (error) {{
-
-            try {{
-
-                const textArea =
-                    document.createElement(
-                        "textarea"
-                    );
-
-                textArea.value =
-                    plainText;
-
-                textArea.style.position =
-                    "absolute";
-
-                textArea.style.left =
-                    "-9999px";
-
-                document.body.appendChild(
-                    textArea
-                );
-
-                textArea.select();
-
-                document.execCommand(
-                    "copy"
-                );
-
-                textArea.remove();
-
-                showStatus(
-                    "Copied as text",
-                    "success"
-                );
-
-            }} catch (fallbackError) {{
-
-                showStatus(
-                    "Copy failed",
-                    "error"
-                );
-            }}
-        }}
-    }}
-
-
-    copyButton.addEventListener(
-        "click",
-        copyResult
-    );
-
-}})();
-</script>
-"""
-
-    # components.v1 does not resize automatically.
-    # Limit the embedded area and allow scrolling for
-    # long transcripts.
-    estimated_height = (
-        100
-        + len(items) * 90
-    )
-
-    component_height = min(
-        max(
-            estimated_height,
-            350,
-        ),
+    estimated_height = min(
+        max(300, len(data["items"]) * 115),
         5000,
     )
 
     components.html(
-        component_html,
-        height=component_height,
+        page,
+        height=estimated_height,
         scrolling=True,
     )
 
 
 # =========================================================
-# Streamlit UI
+# Streamlit interface
 # =========================================================
 
-st.title(
-    "🌐 YouTube Transcript Translator"
-)
-
-st.write(
-    "Translate a public YouTube video while preserving "
-    "the original spoken content and conversational context."
+st.title("🌐 Selinite")
+st.caption(
+    "Translate the spoken content of a public YouTube video."
 )
 
 youtube_url = st.text_input(
     "YouTube URL",
-    placeholder=(
-        "https://www.youtube.com/watch?v=..."
-    ),
+    placeholder="https://www.youtube.com/watch?v=...",
 )
 
 target_language = st.selectbox(
     "Translate to",
-    list(
-        LANGUAGES.keys()
-    ),
-    index=0,
+    options=list(LANGUAGES.keys()),
 )
 
 translate_button = st.button(
@@ -1024,94 +422,20 @@ translate_button = st.button(
     use_container_width=True,
 )
 
-
-# =========================================================
-# Main operation
-# =========================================================
-
 if translate_button:
-
-    if not youtube_url.strip():
-        st.error(
-            "Please enter a YouTube URL."
-        )
-
-        st.stop()
-
     try:
-        normalized_url = canonical_youtube_url(
-            youtube_url
-        )
+        valid_url = clean_youtube_url(youtube_url)
 
         with st.spinner(
-            "Transcribing and translating with "
-            "Gemini 3.1 Flash-Lite..."
+            "Transcribing and translating the video..."
         ):
-            result = translate_youtube_video(
-                normalized_url,
+            result = translate_video(
+                valid_url,
                 LANGUAGES[target_language],
             )
 
-        items = result["items"]
+        st.success("Translation completed.")
+        render_translation(result)
 
-        st.success(
-            f"Translation complete: "
-            f"{len(items)} subtitle segments."
-        )
-
-        st.info(
-            "Detected source language: "
-            f"**{result['source_language']}**"
-        )
-
-        st.divider()
-
-        st.subheader(
-            "Result"
-        )
-
-        show_rich_result(
-            items
-        )
-
-        plain_text = make_plain_text(
-            items
-        )
-
-        rich_html = make_html_document(
-            items
-        )
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.download_button(
-                label="Download text",
-                data=plain_text,
-                file_name=(
-                    "translated_transcript.txt"
-                ),
-                mime=(
-                    "text/plain; charset=utf-8"
-                ),
-                use_container_width=True,
-            )
-
-        with col2:
-            st.download_button(
-                label="Download rich text",
-                data=rich_html,
-                file_name=(
-                    "translated_transcript.html"
-                ),
-                mime=(
-                    "text/html; charset=utf-8"
-                ),
-                use_container_width=True,
-            )
-
-    except Exception as exc:
-        st.error(
-            "Something went wrong:\n\n"
-            f"{str(exc)}"
-        )
+    except Exception as error:
+        st.error(str(error))
